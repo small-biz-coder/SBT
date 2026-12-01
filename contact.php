@@ -33,6 +33,56 @@ function loadEnv($path) {
 
 loadEnv(__DIR__ . '/../.env');
 
+// Shared Neon (Postgres) backup database. Every row carries SITE_ID (the tenant id).
+function connectDb() {
+    try {
+        $dsn = sprintf(
+            'pgsql:host=%s;port=%s;dbname=%s;sslmode=require',
+            getenv('DB_HOST'), getenv('DB_PORT') ?: '5432', getenv('DB_NAME')
+        );
+        return new PDO($dsn, getenv('DB_USER'), getenv('DB_PASSWORD'), [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_TIMEOUT            => 10, // allows for a Neon cold start
+            PDO::ATTR_EMULATE_PREPARES   => true, // safe with Neon's pooled endpoint
+        ]);
+    } catch (Throwable $e) {
+        error_log('Backup DB connect error: ' . $e->getMessage());
+        return null;
+    }
+}
+
+function saveSubmission($db, array $d) {
+    if (!$db) return null;
+    try {
+        $stmt = $db->prepare(
+            'INSERT INTO form_submissions (site_id, name, email, phone, service, message)
+             VALUES (:site_id, :name, :email, :phone, :service, :message) RETURNING id'
+        );
+        $stmt->execute([
+            ':site_id' => getenv('SITE_ID'),
+            ':name'    => $d['name'],
+            ':email'   => $d['email'],
+            ':phone'   => $d['phone'],
+            ':service' => $d['service'],
+            ':message' => $d['message'],
+        ]);
+        return (int) $stmt->fetchColumn();
+    } catch (Throwable $e) {
+        error_log('Backup DB save error: ' . $e->getMessage());
+        return null;
+    }
+}
+
+function markEmailSent($db, $id) {
+    if (!$db || !$id) return;
+    try {
+        $db->prepare('UPDATE form_submissions SET email_sent = true WHERE id = :id AND site_id = :site_id')
+           ->execute([':id' => $id, ':site_id' => getenv('SITE_ID')]);
+    } catch (Throwable $e) {
+        error_log('Backup DB update error: ' . $e->getMessage());
+    }
+}
+
 if (isset($_POST['submit'])) {
     $recaptchaToken = $_POST['g-recaptcha-response'] ?? '';
     $secretKey = getenv('RECAPTCHA_SECRET_KEY');
@@ -57,6 +107,14 @@ if (isset($_POST['submit'])) {
         echo "Invalid email address";
         exit;
     }
+
+    // Backup copy first, so the submission survives an email failure.
+    // A database problem is logged but never blocks the email.
+    $db = connectDb();
+    $submissionId = saveSubmission($db, [
+        'name' => $name, 'email' => $replyTo, 'phone' => $phone,
+        'service' => $service, 'message' => $message,
+    ]);
 
     $mail = new PHPMailer(true);
 
@@ -85,6 +143,7 @@ if (isset($_POST['submit'])) {
                        . $message;
 
         $mail->send();
+        markEmailSent($db, $submissionId);
         header("Location: thank-you.html");
         exit;
     } catch (Exception $e) {
