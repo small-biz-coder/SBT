@@ -36,9 +36,13 @@ loadEnv(__DIR__ . '/../.env');
 // Shared Neon (Postgres) backup database. Every row carries SITE_ID (the tenant id).
 function connectDb() {
     try {
+        $host = getenv('DB_HOST');
+        // Older libpq builds don't send SNI, so Neon needs the endpoint ID
+        // (first part of the host, minus "-pooler") passed explicitly.
+        $endpoint = preg_replace('/-pooler$/', '', explode('.', $host)[0]);
         $dsn = sprintf(
-            'pgsql:host=%s;port=%s;dbname=%s;sslmode=require',
-            getenv('DB_HOST'), getenv('DB_PORT') ?: '5432', getenv('DB_NAME')
+            'pgsql:host=%s;port=%s;dbname=%s;sslmode=require;options=endpoint=%s',
+            $host, getenv('DB_PORT') ?: '5432', getenv('DB_NAME'), $endpoint
         );
         return new PDO($dsn, getenv('DB_USER'), getenv('DB_PASSWORD'), [
             PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
